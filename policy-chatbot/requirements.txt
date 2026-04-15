@@ -1,0 +1,11 @@
+flask
+flask-cors
+langchain
+langchain-community
+langchain-huggingface
+pypdf
+chromadb
+sentence-transformers
+ollama
+openai
+python-dotenv

@@ -1,0 +1,148 @@
+Plan: Multimodal Visual Cargo Engine
+
+ Context
+
+ Logistify currently accepts text-only shipment descriptions. We're adding image upload so users can photograph their cargo and let GPT-4o's vision capabilities extract item
+ type, weight/volume estimates, and hazard flags from visual inspection — before running the standard pricing pipeline.
+
+ Key Decisions
+
+ - Image storage: Compressed thumbnail (256px) stored in QuoteData JSON blob in SQLite (~15-20KB per quote)
+ - Image-only uploads: Allowed, but if no route text is provided, a smooth inline route prompt slides down asking "Where is this shipping from and to?" — the POST is blocked
+ client-side until route info is filled in
+ - Vision model: gpt-4o when image is present (better visual understanding), gpt-4o-mini for text-only (cheaper)
+
+ ---
+ Files to Modify (in order)
+
+ 1. src/lib/types.ts
+
+ - Add cargo_image_thumbnail?: string to QuoteData (optional, backward-compatible)
+ - Add image_analysis_used?: boolean to ExtractionResult
+
+ 2. src/lib/validation.ts
+
+ - Add isValidBase64Image(data: string): boolean
+   - Checks for data:image/(jpeg|png|webp);base64, prefix
+   - Rejects strings over ~1.4MB (safety cap for the already-compressed image)
+
+ 3. src/app/page.tsx — Vision Upload UI
+
+ New imports: useRef from React, ImagePlus and X from lucide-react
+
+ New state:
+ - imagePreview: string | null — 256px thumbnail data URL for display + DB storage
+ - imageBase64: string | null — 1024px compressed data URL for OpenAI API
+ - showRoutePrompt: boolean — controls the slide-down route input
+ - routeText: string — value of the inline route input
+
+ compressImage(file, maxDim, quality) helper:
+ - Browser Canvas API to resize + JPEG-compress. No external library.
+ - Generates two versions in parallel: 1024px (API) + 256px (thumbnail)
+
+ Hidden file input: <input type="file" accept="image/jpeg,image/png,image/webp"> controlled via ref
+
+ ImagePlus button: Left of the Search button in the bottom bar. Subtle icon button with hover glow, strokeWidth={1.5}.
+
+ Thumbnail strip: Between the glass-card and error alert. 64px rounded preview with X remove button + "Cargo image attached" label.
+
+ Inline route prompt (image-only flow):
+ - When user clicks Search with an image but no text → instead of submitting, set showRoutePrompt = true
+ - A smooth slide-down input appears below the search bar with placeholder "e.g. Shanghai to Berlin"
+ - Animated with CSS transition (max-height + opacity, ~300ms ease-out)
+ - Once route text is entered and user clicks Search again (or presses Enter), combine routeText as the query and submit normally
+ - X button to dismiss the route prompt
+
+ handleSearch() changes:
+ - If image present but no query text and no routeText → show route prompt, return early
+ - If routeText is filled → use it as the query
+ - Skip looksLikeShipmentQuery validation when image is present
+ - Send { query, image, thumbnail } to API
+
+ Loading messages: Dynamically prepend "Analyzing cargo image..." when image is attached
+
+ Button disabled state: !query.trim() && !imageBase64
+
+ 4. src/app/api/quote/route.ts — Updated POST Handler
+
+ - Parse { query, image, thumbnail } from request body
+ - New validation:
+   - Require at least query (the route prompt ensures this client-side, but validate server-side too)
+   - Validate image with isValidBase64Image() if present
+   - Only run looksLikeShipmentQuery when text-only (no image)
+ - Pass image to extractShipmentDetails(query, image)
+ - After generateFullQuote(), attach thumbnail to quoteData.cargo_image_thumbnail if provided
+ - Use gpt-4o when image present (handled inside ai-services.ts)
+
+ 5. src/app/api/quote/_lib/ai-services.ts — Vision-Enabled Extraction
+
+ Signature change: extractShipmentDetails(query: string, image?: string)
+
+ Model selection: image ? "gpt-4o" : "gpt-4o-mini"
+
+ System prompt addendum (appended when image present):
+ ═══ VISUAL CARGO INSPECTION ═══
+ You are also a Visual Logistics Inspector. Analyze the provided image to:
+ 1. Identify cargo type, packaging, visible labels/markings
+ 2. Detect hazard symbols, battery indicators, fragile stickers
+ 3. Estimate quantity if multiple items visible
+ 4. Override or refine text description if image contradicts it
+
+ If image shows hazard markings, set hazard_flag: true and prefix
+ hazard_reason with "Visual inspection: ".
+ If no hazard markings visible, still apply the standard Battery &
+ Hazard Enforcement rules from the text description.
+
+ Multimodal messages array:
+ - When image present: user content becomes [{ type: "text", text: query }, { type: "image_url", image_url: { url: image, detail: "high" } }]
+ - When text-only: keep current string format (no breaking change)
+
+ Post-extraction: Set extracted.image_analysis_used = true when image was provided
+
+ 6. src/app/dashboard/components/CargoProfile.tsx — Image in Dashboard
+
+ When d.cargo_image_thumbnail exists:
+ - Replace the Lucide icon <div> with a 40x40 <img> showing the cargo photo (rounded-xl, object-cover)
+ - Small Eye icon badge overlay at bottom-right (orange circle with white Eye icon)
+ - "Visual AI analysis" pill below the cargo details section
+
+ When no thumbnail: keep current Lucide icon (fully backward-compatible)
+
+ ---
+ Client-Side Image Compression
+
+ - Max raw file size: 10MB (reject larger with friendly error)
+ - Two versions in parallel via Canvas API:
+   - API: 1024px max dimension, JPEG quality 0.7 (~100-300KB)
+   - Thumbnail: 256px max dimension, JPEG quality 0.6 (~5-20KB)
+ - Server safety cap: isValidBase64Image() rejects Base64 > 1.4MB
+
+ Data Flow
+
+ User uploads photo + types route (or gets prompted for route)
+   ↓
+ Client compresses → 1024px (API) + 256px (thumbnail)
+   ↓
+ POST /api/quote { query, image, thumbnail }
+   ↓
+ extractShipmentDetails(query, image) — gpt-4o multimodal call
+   ↓
+ [rest of pipeline unchanged: brokers, rates, pricing, recommendation]
+   ↓
+ quoteData.cargo_image_thumbnail = thumbnail
+   ↓
+ saveQuote() → SQLite (thumbnail in JSON blob, ~15-20KB extra)
+   ↓
+ Dashboard fetches quote → CargoProfile shows thumbnail + Eye badge
+
+ Verification
+
+ 1. Text-only (regression): Submit text query, no image → works exactly as before
+ 2. Image + text: Upload cargo photo + "Ship this from Shanghai to Berlin" → AI uses both, dashboard shows thumbnail
+ 3. Image-only → route prompt: Upload photo, click Search with empty textarea → slide-down route prompt appears, submit blocked until route is entered
+ 4. Large file rejection: Upload 15MB image → client rejects before sending
+ 5. Invalid file type: Upload a PDF → file picker blocks it; server also validates
+ 6. Dashboard thumbnail: CargoProfile shows cargo photo with Eye badge, "Visual AI analysis" pill
+ 7. Old quotes: Existing quotes without images render with Lucide icon as before
+ 8. Dark mode: Image preview, upload button, route prompt all look correct in both themes
+ 9. Remove image: Click X on thumbnail → clears image state, hides route prompt if shown

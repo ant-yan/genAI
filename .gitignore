@@ -1,0 +1,29 @@
+# ML Models (too large for GitHub)
+*.joblib
+*.pkl
+*.model
+
+# Next.js
+logistify/node_modules/
+logistify/.next/
+logistify/.env.local
+
+# Python
+policy-chatbot/venv/
+hs-code-matcher/venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Vector DB (rebuilt by running seed_vector_db.py)
+policy-chatbot/chroma_db/
+
+# Environment files
+.env
+*.env
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
